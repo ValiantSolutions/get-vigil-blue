@@ -11,8 +11,8 @@ umask 077
 
 # Stamped by the release workflow. "__UNRELEASED__" means a developer's copy, which uses
 # images already on the machine, named by VIGIL_BUNDLE_IMAGE, and logs in to nothing.
-RELEASE_VERSION="v0.1.0-rc.1"
-BUNDLE_IMAGE="ghcr.io/valiantsolutions/vigil-blue@sha256:65c15a0a18ddf0e8f562344e1dc5c317cb09160627c4b1e742a96257d3a5c290"
+RELEASE_VERSION="v0.1.0-rc.3"
+BUNDLE_IMAGE="ghcr.io/valiantsolutions/vigil-blue@sha256:6932c43bffac49abecf6d0a57441b320894f64067161f4b6b95148c62647d9c7"
 
 REGISTRY="ghcr.io"
 START_TIMEOUT=600
@@ -114,6 +114,14 @@ ensure_secrets() {
   fi
 }
 
+# Whether the port of an address that has one exists.
+port_exists() {
+  local port="${1#*://}"
+  port="${port%%/*}"
+  port="$((10#${port##*:}))"
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
 check_settings() {
   local name value missing="" host='[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?'
   for name in VIGIL_PUBLIC_URL VIGIL_LLM_ENDPOINT VIGIL_LLM_MODEL VIGIL_LLM_API_KEY; do
@@ -124,6 +132,10 @@ check_settings() {
   done
   [ -z "$missing" ] || die "fill in these settings in .env:${missing}"
 
+  for name in VIGIL_PUBLIC_URL VIGIL_LLM_ENDPOINT; do
+    [[ ! "$(setting "$name")" =~ ^https?://[^/:]*:[0-9]+(/|$) ]] || port_exists "$(setting "$name")" ||
+      die "${name} has a port that does not exist. Ports go from 1 to 65535"
+  done
   value="$(setting VIGIL_PUBLIC_URL)"
   [[ "$value" =~ ^https://${host}$ || "$value" =~ ^http://localhost(:[0-9]{1,5})?$ ]] ||
     die "VIGIL_PUBLIC_URL must look like https://vigil.agency.gov, with no path or final slash"
@@ -165,11 +177,45 @@ write_llm_profile() {
   mv -f -- config/llm-providers.yaml.next config/llm-providers.yaml
 }
 
+# Writes the public list and the certificates in $2 to $3, or says why $2 cannot be used.
+add_own_certificates() {
+  local told
+  [ -f "$2" ] && [ -r "$2" ] || die "$2 is not a file this user can read"
+  if ! told="$(docker run --rm -i --network none "$1" \
+    python -m vigil_security.trusted_certificates < "$2" 2>&1 > "$3")"; then
+    rm -f -- "$3"
+    die "$2 cannot be used: ${told}"
+  fi
+  say "$told"
+}
+
+# Every service checks certificates against this file: the public list, then the customer's own
+# certificate authority when they saved one as config/private-ca.pem. Takes the images list of
+# the release to run, so an upgrade finds a file it cannot use before it stops anything.
+write_trusted_certificates() {
+  local image own=config/private-ca.pem next=config/trusted-certificates.pem.next
+  image="$(head -n 1 "$1")"
+  if [ -L "$own" ] || [ -e "$own" ]; then
+    add_own_certificates "$image" "$own" "$next"
+  elif ! docker run --rm --network none "$image" \
+    python -m vigil_security.trusted_certificates --public-only > "$next"; then
+    rm -f -- "$next"
+    die "could not write the list of trusted certificates"
+  fi
+  chmod 644 "$next"
+  mv -f -- "$next" config/trusted-certificates.pem
+}
+
+# A release from before this list has nothing that reads it or writes it. `restore` can put one
+# back, and it must still start.
+uses_trusted_certificates() { grep -q 'config/trusted-certificates\.pem' "$1"; }
+
 # Services read these files only when they start, and Compose restarts one only when its own
 # definition changes. Every service carries this digest, so a changed file restarts them.
 note_config() {
-  local digest
-  digest="$(find release config/*.yaml -type f | LC_ALL=C sort | while IFS= read -r file; do
+  local digest files=(release config/*.yaml)
+  if uses_trusted_certificates docker-compose.yml; then files+=(config/trusted-certificates.pem); fi
+  digest="$(find "${files[@]}" -type f | LC_ALL=C sort | while IFS= read -r file; do
     printf '%s\n' "$file"
     cat -- "$file"
   done | openssl dgst -sha256 | sed 's/^.*= *//')"
@@ -257,6 +303,10 @@ cmd_start() {
   chmod 600 .env
   check_settings
   [ -n "$(setting VIGIL_FIRST_ADMIN_PASSWORD)" ] || first_start=yes
+  # Before anything is created: a file it refuses leaves the install as it was.
+  if uses_trusted_certificates docker-compose.yml; then
+    write_trusted_certificates release/images.list
+  fi
   ensure_secrets
   write_llm_profile
   point_at_siem_file
@@ -319,6 +369,7 @@ cmd_upgrade() {
     grep -q "^${name}=" .env || set_setting "$name" "${line#*=}"
   done < <(grep -E '^[A-Z0-9_]+=' "$new/release/env.template")
   check_settings
+  write_trusted_certificates "$new/release/images.list"
 
   say "Stopping Vigil Blue ${from}..."
   others="$(docker compose config --services | grep -vx postgres)"
@@ -353,6 +404,17 @@ cmd_restore() {
     docker image inspect "$answer" >/dev/null 2>&1 ||
       die "this machine no longer has the images of $(cut -d' ' -f1 "$from/release/version"). Run that release's installer in an empty directory first"
   done < "$from/release/images.list"
+
+  # Starting refuses settings this installer does not take, and an authority that has expired
+  # since the backup. Checked on copies: the backup stays as it is.
+  WORK_DIR="$(mktemp -d)"
+  cp "$from/.env" "$WORK_DIR/.env"
+  (cd "$WORK_DIR" && check_settings) ||
+    die "${from}/.env cannot be used. Nothing was changed. Correct it there, then restore again"
+  answer="$from/config/private-ca.pem"
+  if uses_trusted_certificates "$from/docker-compose.yml" && { [ -L "$answer" ] || [ -e "$answer" ]; }; then
+    add_own_certificates "$(head -n 1 "$from/release/images.list")" "$answer" "$WORK_DIR/trusted.pem" >/dev/null
+  fi
 
   say "This replaces all Vigil Blue data and settings here with ${from}. Anything newer is lost."
   answer="${VIGIL_CONFIRM_RESTORE:-}"
@@ -405,6 +467,11 @@ cmd_backup() {
     mv "$dir/${database}.dump.part" "$dir/${database}.dump"
   done
   cp -R .env config release docker-compose.yml "$dir/"
+  # A link would be lost with the file it leads to.
+  if [ -L config/private-ca.pem ] && [ -f config/private-ca.pem ]; then
+    rm -f -- "$dir/config/private-ca.pem"
+    cp config/private-ca.pem "$dir/config/private-ca.pem"
+  fi
   BACKUP_DIR="$dir"
   say "Saved to ${dir}. It holds every secret and all case data: move it somewhere safe."
 }
